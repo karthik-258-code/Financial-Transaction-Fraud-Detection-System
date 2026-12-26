@@ -1,78 +1,55 @@
-"""Preprocessing utilities for transaction data."""
+"""Feature preparation, saved inside the model so training and prediction always match."""
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
+
+TARGET = "isFraud"
+CATEGORICAL = ["transaction_type"]
+MONEY = ["amount", "oldbalanceOrg", "newbalanceOrig", "oldbalanceDest", "newbalanceDest"]
+FEATURES = CATEGORICAL + MONEY
 
 
-def build_preprocessing_pipeline(categorical_cols: list[str], numeric_cols: list[str]) -> ColumnTransformer:
-    """Build a preprocessing transformer for numeric and categorical features."""
-
-    # Numeric pipeline: fill missing values with median and scale
-    numeric_pipeline = (
-        "numeric",
-        Pipeline(
-            [
-                ("impute", SimpleImputer(strategy="median")),
-                ("scale", StandardScaler()),
-            ]
-        ),
-        numeric_cols,
+def add_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Turn raw balances into signals that mean the same for small and large accounts."""
+    amount = df["amount"]
+    scale = amount.abs() + 1
+    features = pd.DataFrame(
+        {
+            "share_of_balance": (amount / (df["oldbalanceOrg"].abs() + 1)).clip(0, 2),
+            "origin_mismatch": ((df["oldbalanceOrg"] - amount - df["newbalanceOrig"]).abs() / scale).clip(0, 2),
+            "dest_mismatch": ((df["oldbalanceDest"] + amount - df["newbalanceDest"]).abs() / scale).clip(0, 2),
+        },
+        index=df.index,
     )
+    for column in MONEY:
+        features[f"log_{column}"] = np.log1p(df[column].clip(lower=0))
+    return features
 
-    # Categorical pipeline: fill missing with a sentinel value and one-hot encode
-    categorical_pipeline = (
-        "categorical",
-        Pipeline(
-            [
-                ("impute", SimpleImputer(strategy="constant", fill_value="missing")),
-                ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
-            ]
-        ),
-        categorical_cols,
+
+def build_preprocessor() -> ColumnTransformer:
+    """Median-fill and scale numbers; one-hot encode the transaction type."""
+    numeric = Pipeline(
+        [
+            ("features", FunctionTransformer(add_features)),
+            ("impute", SimpleImputer(strategy="median")),
+            ("scale", StandardScaler()),
+        ]
     )
-
-    transformer = ColumnTransformer(
-        transformers=[numeric_pipeline, categorical_pipeline],
-        remainder="drop",
-        sparse_threshold=0,
+    categorical = Pipeline(
+        [
+            ("impute", SimpleImputer(strategy="constant", fill_value="missing")),
+            ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+        ]
     )
+    return ColumnTransformer([("numeric", numeric, MONEY), ("categorical", categorical, CATEGORICAL)])
 
-    return transformer
 
-
-def prepare_feature_matrix(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series, list[str], list[str]]:
-    """Prepare X, y feature matrix and list column names.
-
-    Returns:
-        X (DataFrame): features
-        y (Series): target variable (isFraud)
-        categorical_cols (list): categorical column names
-        numeric_cols (list): numeric column names
-    """
-
-    df = df.copy()
-
-    # Basic missing-value handling
-    # - For numeric columns, filling missing values with median is done in the pipeline
-    # - For categorical columns, missing values are treated as a separate category
-
-    # Identify columns
-    target_col = "isFraud"
-    y = df[target_col].astype(int)
-
-    # Candidate feature columns (exclude id and target)
-    drop_cols = {"transaction_id", target_col}
-    feature_cols = [c for c in df.columns if c not in drop_cols]
-
-    # Determine numeric vs categorical
-    numeric_cols = df[feature_cols].select_dtypes(include="number").columns.to_list()
-    categorical_cols = df[feature_cols].select_dtypes(exclude="number").columns.to_list()
-
-    X = df[feature_cols].copy()
-
-    return X, y, categorical_cols, numeric_cols
+def split_features(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
+    """Return the model's input columns and the fraud label. Extra columns are ignored."""
+    return df[FEATURES], df[TARGET].astype(int)

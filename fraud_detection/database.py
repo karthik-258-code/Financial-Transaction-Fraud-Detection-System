@@ -1,113 +1,67 @@
-"""SQLite persistence for transaction records."""
+"""SQLite storage for predictions."""
 
 from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
+
+COLUMNS = [
+    "transaction_id",
+    "transaction_type",
+    "amount",
+    "oldbalanceOrg",
+    "newbalanceOrig",
+    "oldbalanceDest",
+    "newbalanceDest",
+    "predicted",
+    "probability",
+    "predicted_at",
+]
 
 
-class TransactionDB:
-    """Simple wrapper around a SQLite database for storing transaction predictions."""
+class PredictionDB:
+    """Stores each transaction checked with ``predict`` and the model's answer."""
 
     def __init__(self, db_path: str = "db/transactions.db"):
         self.db_path = db_path
-        self._ensure_db()
-
-    def _ensure_db(self) -> None:
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as conn:
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute(
-                """CREATE TABLE IF NOT EXISTS transactions (
+                """CREATE TABLE IF NOT EXISTS predictions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     transaction_id TEXT,
-                    amount REAL,
-                    transaction_type TEXT,
-                    oldbalanceOrg REAL,
-                    newbalanceOrig REAL,
-                    oldbalanceDest REAL,
-                    newbalanceDest REAL,
-                    isFraud INTEGER,
-                    predicted INTEGER,
-                    predicted_at TEXT
+                    transaction_type TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    oldbalanceOrg REAL NOT NULL,
+                    newbalanceOrig REAL NOT NULL,
+                    oldbalanceDest REAL NOT NULL,
+                    newbalanceDest REAL NOT NULL,
+                    predicted INTEGER NOT NULL,
+                    probability REAL NOT NULL,
+                    predicted_at TEXT NOT NULL
                 )"""
             )
-            conn.commit()
 
-    def insert_transaction(self, record: Dict[str, Any]) -> None:
-        """Insert a single transaction record into the database."""
-        with sqlite3.connect(self.db_path) as conn:
+    def insert(self, record: dict[str, Any]) -> None:
+        row = {**record, "predicted_at": datetime.now(timezone.utc).isoformat()}
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
-                """INSERT INTO transactions (
-                    transaction_id,
-                    amount,
-                    transaction_type,
-                    oldbalanceOrg,
-                    newbalanceOrig,
-                    oldbalanceDest,
-                    newbalanceDest,
-                    isFraud,
-                    predicted,
-                    predicted_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    record.get("transaction_id"),
-                    record.get("amount"),
-                    record.get("transaction_type"),
-                    record.get("oldbalanceOrg"),
-                    record.get("newbalanceOrig"),
-                    record.get("oldbalanceDest"),
-                    record.get("newbalanceDest"),
-                    int(record.get("isFraud", 0)),
-                    int(record.get("predicted", 0)),
-                    record.get("predicted_at", datetime.utcnow().isoformat()),
-                ),
+                f"INSERT INTO predictions ({', '.join(COLUMNS)}) VALUES ({', '.join('?' for _ in COLUMNS)})",
+                [row[column] for column in COLUMNS],
             )
-            conn.commit()
 
-    def get_statistics(self) -> Dict[str, int]:
-        """Return basic statistics from stored transactions."""
-        with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(1) FROM transactions")
-            total = cursor.fetchone()[0] or 0
+    def counts(self) -> tuple[int, int]:
+        """Return how many predictions are stored and how many were fraud."""
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return conn.execute("SELECT COUNT(*), COALESCE(SUM(predicted), 0) FROM predictions").fetchone()
 
-            cursor.execute("SELECT COUNT(1) FROM transactions WHERE isFraud = 1")
-            fraud = cursor.fetchone()[0] or 0
-
-            cursor.execute("SELECT COUNT(1) FROM transactions WHERE predicted = 1")
-            predicted_fraud = cursor.fetchone()[0] or 0
-
-        return {
-            "total": total,
-            "fraud_records": fraud,
-            "predicted_fraud": predicted_fraud,
-        }
-
-    def list_recent(self, limit: int = 10) -> list[Dict[str, Any]]:
-        """Return a list of most recent transaction records."""
-        with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT transaction_id, amount, transaction_type, oldbalanceOrg, newbalanceOrig, oldbalanceDest, newbalanceDest, isFraud, predicted, predicted_at "
-                "FROM transactions ORDER BY id DESC LIMIT ?",
-                (limit,),
-            )
-            rows = cursor.fetchall()
-
-        columns = [
-            "transaction_id",
-            "amount",
-            "transaction_type",
-            "oldbalanceOrg",
-            "newbalanceOrig",
-            "oldbalanceDest",
-            "newbalanceDest",
-            "isFraud",
-            "predicted",
-            "predicted_at",
-        ]
-
-        return [dict(zip(columns, row)) for row in rows]
+    def recent(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return the latest predictions, newest first."""
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            rows = conn.execute(
+                f"SELECT {', '.join(COLUMNS)} FROM predictions ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(zip(COLUMNS, row)) for row in rows]

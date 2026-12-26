@@ -1,117 +1,77 @@
-"""CLI entrypoint for the Fraud Detection System."""
+"""Command line for the Fraud Detection System."""
 
 from __future__ import annotations
 
 import argparse
-import os
 import sys
+from pathlib import Path
 
 import pandas as pd
 
 from fraud_detection.cli import prompt_transaction
-from fraud_detection.database import TransactionDB
+from fraud_detection.data_generator import generate_transactions
 from fraud_detection.data_loader import load_transactions_csv
-from fraud_detection.model import ModelResult, build_model_pipeline, load_model, save_model, train_model
-from fraud_detection.preprocess import build_preprocessing_pipeline, prepare_feature_matrix
+from fraud_detection.database import PredictionDB
+from fraud_detection.model import Evaluation, known_types, load_model, save_model, train_and_evaluate
+from fraud_detection.preprocess import FEATURES
 from fraud_detection.stats import dataset_statistics, print_stats
-from fraud_detection.visualize import plot_amount_distribution, plot_class_balance
+from fraud_detection.visualize import plot_amount_distribution, plot_class_balance, plot_precision_recall
 
-
+DEFAULT_DATA_PATH = "data/transactions.csv"
 DEFAULT_MODEL_PATH = "models/fraud_model.joblib"
 DEFAULT_DB_PATH = "db/transactions.db"
 
 
+def generate_command(args: argparse.Namespace) -> None:
+    df = generate_transactions(rows=args.rows, fraud_rate=args.fraud_rate, seed=args.seed)
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(args.output, index=False)
+    print(f"Saved {len(df):,} synthetic transactions to {args.output}")
+
+
 def train_command(args: argparse.Namespace) -> None:
     df = load_transactions_csv(args.data)
+    print_stats(dataset_statistics(df))
 
-    print("Loaded dataset with", len(df), "rows")
-    stats = dataset_statistics(df)
-    print_stats(stats)
-
-    X, y, cat_cols, num_cols = prepare_feature_matrix(df)
-    preprocessor = build_preprocessing_pipeline(categorical_cols=cat_cols, numeric_cols=num_cols)
-
-    pipeline = build_model_pipeline(preprocessor, model_type=args.model)
-    model, results = train_model(pipeline, X, y)
-
-    os.makedirs(os.path.dirname(args.model_path), exist_ok=True)
+    model, evaluation = train_and_evaluate(df, model_type=args.model)
+    print_evaluation(evaluation)
     save_model(model, args.model_path)
-
-    print("\nModel trained and saved to", args.model_path)
-    print_metrics(results)
-
-    if args.db:
-        db = TransactionDB(args.db)
-        # Store training data in DB (optional): mark predictions and label
-        y_pred = model.predict(X)
-        for row_idx in range(len(df)):
-            record = {
-                "transaction_id": str(df.iloc[row_idx].get("transaction_id", f"train-{row_idx}")),
-                "amount": float(df.iloc[row_idx].get("amount", 0)),
-                "transaction_type": df.iloc[row_idx].get("transaction_type", ""),
-                "oldbalanceOrg": float(df.iloc[row_idx].get("oldbalanceOrg", 0)),
-                "newbalanceOrig": float(df.iloc[row_idx].get("newbalanceOrig", 0)),
-                "oldbalanceDest": float(df.iloc[row_idx].get("oldbalanceDest", 0)),
-                "newbalanceDest": float(df.iloc[row_idx].get("newbalanceDest", 0)),
-                "isFraud": int(df.iloc[row_idx].get("isFraud", 0)),
-                "predicted": int(y_pred[row_idx]),
-            }
-            db.insert_transaction(record)
-
-        print("Stored training records in database:", args.db)
+    print("Model saved to", args.model_path)
+    if args.plot:
+        plot_precision_recall(evaluation, args.plot)
 
 
 def predict_command(args: argparse.Namespace) -> None:
-    if not os.path.exists(args.model_path):
-        print(f"Model not found at {args.model_path}. Please train first.")
-        sys.exit(1)
-
+    if not Path(args.model_path).exists():
+        raise FileNotFoundError(f"No model at {args.model_path}. Create one with: python main.py train")
     model = load_model(args.model_path)
-    db = TransactionDB(args.db)
+    db = PredictionDB(args.db)
 
     while True:
-        transaction = prompt_transaction()
-        X = transaction.to_dataframe()
-        prediction = int(model.predict(X)[0])
+        transaction = prompt_transaction(known_types(model))
+        X = pd.DataFrame([transaction])[FEATURES]
+        probability = float(model.predict_proba(X)[0, 1])
+        predicted = int(model.predict(X)[0])
 
-        print("\nPrediction result:")
-        print("  -> Fraudulent" if prediction == 1 else "  -> Legitimate")
+        print(f"\n  -> {'Fraudulent' if predicted else 'Legitimate'} (fraud probability {probability:.1%})")
+        db.insert({**transaction, "predicted": predicted, "probability": probability})
 
-        record = {
-            "transaction_id": transaction.transaction_id,
-            "amount": transaction.amount,
-            "transaction_type": transaction.transaction_type,
-            "oldbalanceOrg": transaction.oldbalanceOrg,
-            "newbalanceOrig": transaction.newbalanceOrig,
-            "oldbalanceDest": transaction.oldbalanceDest,
-            "newbalanceDest": transaction.newbalanceDest,
-            "isFraud": 0,
-            "predicted": prediction,
-        }
-        db.insert_transaction(record)
-
-        again = input("\nPredict another transaction? (y/n): ").strip().lower()
-        if again != "y":
+        if input("\nPredict another transaction? (y/n): ").strip().lower() != "y":
             break
 
 
 def stats_command(args: argparse.Namespace) -> None:
-    db = TransactionDB(args.db)
-    stats = db.get_statistics()
+    db = PredictionDB(args.db)
+    total, fraud = db.counts()
+    print("\n=== Saved Predictions ===")
+    print(f"Transactions checked: {total}")
+    print(f"Predicted fraud: {fraud}")
 
-    print("\n=== Stored Transaction Statistics ===")
-    print(f"Total stored transactions: {stats['total']}")
-    print(f"Fraudulent (labeled): {stats['fraud_records']}")
-    print(f"Predicted fraud: {stats['predicted_fraud']}")
-
-    recent = db.list_recent(limit=10)
-    if recent:
-        print("\nRecent transactions (most recent first):")
-        for item in recent:
-            print(
-                f"  id={item['transaction_id']} type={item['transaction_type']} amount={item['amount']} "
-                f"predicted={item['predicted']} isFraud={item['isFraud']}"
-            )
+    for item in db.recent():
+        print(
+            f"  id={item['transaction_id']} type={item['transaction_type']} amount={item['amount']:,.2f} "
+            f"{'FRAUD' if item['predicted'] else 'ok'} ({item['probability']:.1%})"
+        )
 
 
 def visualize_command(args: argparse.Namespace) -> None:
@@ -120,101 +80,60 @@ def visualize_command(args: argparse.Namespace) -> None:
     plot_amount_distribution(df, output_path=args.output_amount)
 
 
-def print_metrics(result: ModelResult) -> None:
-    print("\n=== Model Evaluation ===")
-    print(f"Accuracy : {result.accuracy:.3f}")
-    print(f"Precision: {result.precision:.3f}")
-    print(f"Recall   : {result.recall:.3f}\n")
+def print_evaluation(result: Evaluation) -> None:
+    (true_legit, false_alarms), (missed, caught) = result.confusion
+    print(f"=== Results on {result.confusion.sum():,} held-out transactions ===")
+    print(f"Precision: {result.precision:.3f}  ({caught} of {caught + false_alarms} alerts were fraud)")
+    print(f"Recall   : {result.recall:.3f}  ({caught} of {caught + missed} frauds were caught)")
+    print(f"PR-AUC   : {result.pr_auc:.3f}")
+    print(f"  Baseline, largest amounts first: {result.amount_only_pr_auc:.3f}")
+    print(f"  Baseline, random guessing      : {result.fraud_rate:.3f}\n")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Financial Transaction Fraud Detection System")
+    commands = parser.add_subparsers(required=True)
+
+    generate = commands.add_parser("generate", help="Create a synthetic dataset")
+    generate.add_argument("--rows", type=int, default=10_000)
+    generate.add_argument("--fraud-rate", type=float, default=0.03)
+    generate.add_argument("--seed", type=int, default=42)
+    generate.add_argument("--output", default=DEFAULT_DATA_PATH, help="Where to save the CSV")
+    generate.set_defaults(run=generate_command)
+
+    train = commands.add_parser("train", help="Train and evaluate a model")
+    train.add_argument("--data", default=DEFAULT_DATA_PATH, help="Path to CSV dataset")
+    train.add_argument("--model", default="logistic", choices=["logistic", "tree"], help="Model type")
+    train.add_argument("--model-path", default=DEFAULT_MODEL_PATH, help="Where to save the trained model")
+    train.add_argument("--plot", help="Save a precision-recall chart to this path")
+    train.set_defaults(run=train_command)
+
+    predict = commands.add_parser("predict", help="Check a transaction")
+    predict.add_argument("--model-path", default=DEFAULT_MODEL_PATH, help="Path to a trained model")
+    predict.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite file where predictions are saved")
+    predict.set_defaults(run=predict_command)
+
+    stats = commands.add_parser("stats", help="Show saved predictions")
+    stats.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite database path")
+    stats.set_defaults(run=stats_command)
+
+    visualize = commands.add_parser("visualize", help="Chart the dataset")
+    visualize.add_argument("--data", default=DEFAULT_DATA_PATH, help="Path to CSV dataset")
+    visualize.add_argument("--output", help="Save the class balance chart here instead of showing it")
+    visualize.add_argument("--output-amount", help="Save the amount chart here instead of showing it")
+    visualize.set_defaults(run=visualize_command)
+    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Financial Transaction Fraud Detection System"
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    train_parser = subparsers.add_parser("train", help="Train a fraud detection model")
-    train_parser.add_argument(
-        "--data",
-        type=str,
-        default="data/transactions_sample.csv",
-        help="Path to CSV dataset",
-    )
-    train_parser.add_argument(
-        "--model-path",
-        type=str,
-        default=DEFAULT_MODEL_PATH,
-        help="Where to save the trained model",
-    )
-    train_parser.add_argument(
-        "--model",
-        type=str,
-        default="logistic",
-        choices=["logistic", "tree"],
-        help="Model type (logistic or tree)",
-    )
-    train_parser.add_argument(
-        "--db",
-        type=str,
-        default=DEFAULT_DB_PATH,
-        help="SQLite database path for storing transactions",
-    )
-
-    predict_parser = subparsers.add_parser("predict", help="Predict a single transaction")
-    predict_parser.add_argument(
-        "--model-path",
-        type=str,
-        default=DEFAULT_MODEL_PATH,
-        help="Path to a trained model",
-    )
-    predict_parser.add_argument(
-        "--db",
-        type=str,
-        default=DEFAULT_DB_PATH,
-        help="SQLite database path where predictions are stored",
-    )
-
-    stats_parser = subparsers.add_parser("stats", help="Show stored transaction statistics")
-    stats_parser.add_argument(
-        "--db",
-        type=str,
-        default=DEFAULT_DB_PATH,
-        help="SQLite database path",
-    )
-
-    vis_parser = subparsers.add_parser("visualize", help="Generate basic plots")
-    vis_parser.add_argument(
-        "--data",
-        type=str,
-        default="data/transactions_sample.csv",
-        help="Path to CSV dataset",
-    )
-    vis_parser.add_argument(
-        "--output",
-        type=str,
-        default=None,
-        help="Output path for class balance plot (PNG). If omitted, shows interactively.",
-    )
-    vis_parser.add_argument(
-        "--output-amount",
-        type=str,
-        default=None,
-        help="Output path for amount distribution plot (PNG). If omitted, shows interactively.",
-    )
-
-    args = parser.parse_args(argv)
-
-    if args.command == "train":
-        train_command(args)
-    elif args.command == "predict":
-        predict_command(args)
-    elif args.command == "stats":
-        stats_command(args)
-    elif args.command == "visualize":
-        visualize_command(args)
-    else:
-        parser.print_help()
-
+    args = build_parser().parse_args(argv)
+    try:
+        args.run(args)
+    except (FileNotFoundError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print("\nStopped.")
     return 0
 
 
